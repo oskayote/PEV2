@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ParlayEdge</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #070b14; --panel: #0d1728; --card: #111d2e; --card-hover: #162236;
+    --border: #1a2840; --border-light: #243350;
+    --blue: #4f8fff; --blue-dim: #2a4a7f; --blue-glow: rgba(79,143,255,0.15);
+    --safe: #00d68f; --safe-dim: rgba(0,214,143,0.12);
+    --risky: #f5c518; --risky-dim: rgba(245,197,24,0.12);
+    --longshot: #ff4d6d; --longshot-dim: rgba(255,77,109,0.12);
+    --prop: #b47fff; --prop-dim: rgba(180,127,255,0.12);
+    --text: #dde6f5; --muted: #5a7199; --muted2: #8ca0bf;
+    --font: 'Space Grotesk', sans-serif; --mono: 'DM Mono', monospace;
+  }
+  html, body { width:100%; height:100%; background:var(--bg); color:var(--text); font-family:var(--font); overflow:hidden; }
+  #root { width:100%; height:100%; }
+  ::-webkit-scrollbar { width:5px; height:5px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  ::-webkit-scrollbar-thumb { background:var(--border); border-radius:4px; }
+  button { cursor:pointer; font-family:var(--font); border:none; background:none; }
+  input { font-family:var(--font); }
+  @keyframes pulse   { 0%,100%{opacity:1}50%{opacity:0.35} }
+  @keyframes ticker  { 0%{transform:translateX(0)}100%{transform:translateX(-50%)} }
+  @keyframes fadeIn  { from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)} }
+  .fade-in { animation: fadeIn 0.35s ease forwards; }
+  @keyframes slideIn { from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:translateX(0)} }
+  @keyframes glow    { 0%,100%{box-shadow:0 0 12px rgba(79,143,255,0.3)}50%{box-shadow:0 0 28px rgba(79,143,255,0.65)} }
+  @keyframes spin    { to{transform:rotate(360deg)} }
+  @keyframes propIn  { from{opacity:0;max-height:0}to{opacity:1;max-height:600px} }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" src="tweaks-panel.jsx"></script>
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONFIG
+// ─────────────────────────────────────────────────────────────────────────────
+const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+  "refreshSeconds": 5,
+  "safeColor": "#00d68f",
+  "riskyColor": "#f5c518",
+  "longshotColor": "#ff4d6d",
+  "accentBlue": "#4f8fff",
+  "defaultStake": 100
+}/*EDITMODE-END*/;
+
+const ESPN_BASE = 'https://site.api.espn.com/apis/site/v2/sports';
+
+const SPORT_CONFIG = [
+  { label:'NFL',    path:'football/nfl',      emoji:'🏈' },
+  { label:'NBA',    path:'basketball/nba',    emoji:'🏀' },
+  { label:'MLB',    path:'baseball/mlb',      emoji:'⚾' },
+  { label:'NHL',    path:'hockey/nhl',        emoji:'🏒' },
+  { label:'Soccer', path:'soccer/eng.1',      emoji:'⚽' },
+  { label:'UFC',    path:'mma/ufc',           emoji:'🥊' },
+  { label:'Tennis', path:'tennis/atp',        emoji:'🎾' },
+];
+
+SPORT_CONFIG.forEach(s => {
+  s.espn = `${ESPN_BASE}/${s.path}/scoreboard`;
+  s.summaryBase = `${ESPN_BASE}/${s.path}/summary?event=`;
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PARLAY MATH
+// ─────────────────────────────────────────────────────────────────────────────
+function toDecimal(american) {
+  const n = parseInt(String(american).replace('+',''));
+  if (isNaN(n) || n === 0) return 1.91;
+  return n > 0 ? 1 + n/100 : 1 + 100/Math.abs(n);
+}
+function toAmerican(decimal) {
+  if (decimal >= 2) return `+${Math.round((decimal-1)*100)}`;
+  return `${Math.round(-100/(decimal-1))}`;
+}
+function calcParlayOdds(oddsArr) {
+  if (!oddsArr.length) return { american:'+0', payout:0, decimal:1 };
+  const dec = oddsArr.reduce((a,o) => a * toDecimal(o), 1);
+  return { decimal:dec, american:toAmerican(dec), payout:Math.round((dec-1)*100) };
+}
+function calcPayout(oddsArr, stake) {
+  const dec = oddsArr.reduce((a,o) => a * toDecimal(o), 1);
+  return Math.round(stake * dec);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ESPN SCOREBOARD TRANSFORM
+// ─────────────────────────────────────────────────────────────────────────────
+function transformESPN(data, sport, emoji) {
+  if (!data?.events) return [];
+  return data.events.map(ev => {
+    const comp = ev.competitions?.[0];
+    const home = comp?.competitors?.find(c => c.homeAway==='home');
+    const away = comp?.competitors?.find(c => c.homeAway==='away');
+    const status = comp?.status;
+    const live = status?.type?.state === 'in';
+    const final = status?.type?.completed;
+    const homeRec = home?.records?.[0]?.summary || '';
+    const awayRec = away?.records?.[0]?.summary || '';
+    const hw = parseInt(homeRec.split('-')[0])||0, hl = parseInt(homeRec.split('-')[1])||1;
+    const aw = parseInt(awayRec.split('-')[0])||0, al = parseInt(awayRec.split('-')[1])||1;
+    const homeImp = Math.max(0.25, Math.min(0.78, hw/(hw+hl||1)*0.55 + 0.44));
+    const awayImp = 1 - homeImp;
+    const toOdds = p => p > 0.5 ? Math.round(-p/(1-p)*100) : Math.round((1-p)/p*100);
+    return {
+      id: ev.id, sport, logo: emoji,
+      home: home?.team?.shortDisplayName || '—',
+      away: away?.team?.shortDisplayName || '—',
+      homeScore: (live||final) ? (parseInt(home?.score)??'—') : '—',
+      awayScore: (live||final) ? (parseInt(away?.score)??'—') : '—',
+      period: live ? (status?.type?.shortDetail||'') : final ? 'Final' : (status?.type?.shortDetail||'Scheduled'),
+      isLive: live, isFinal: final,
+      homeRecord: homeRec, awayRecord: awayRec,
+      homeOdds: toOdds(homeImp), awayOdds: toOdds(awayImp),
+      homeImp, awayImp,
+    };
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ESPN SUMMARY → PLAYER PROPS
+// ─────────────────────────────────────────────────────────────────────────────
+// Known star players per sport as fallback when ESPN summary has no data
+const STAR_PLAYERS = {
+  NBA: [
+    { name:'LeBron James',    team:'LAL', stats:{ Points:25.5, Rebounds:7.5, Assists:8.5 } },
+    { name:'Stephen Curry',   team:'GSW', stats:{ Points:27.5, Rebounds:5.5, Assists:6.5 } },
+    { name:'Giannis A.',      team:'MIL', stats:{ Points:29.5, Rebounds:11.5, Assists:5.5 } },
+    { name:'Luka Doncic',     team:'DAL', stats:{ Points:32.5, Rebounds:8.5, Assists:8.5 } },
+    { name:'Jayson Tatum',    team:'BOS', stats:{ Points:26.5, Rebounds:8.5, Assists:4.5 } },
+    { name:'Kevin Durant',    team:'PHX', stats:{ Points:27.5, Rebounds:6.5, Assists:5.5 } },
+  ],
+  NFL: [
+    { name:'Patrick Mahomes', team:'KC',  stats:{ 'Pass Yds':279.5, 'Rush Yds':24.5, 'Rec Yds':0 } },
+    { name:'Josh Allen',      team:'BUF', stats:{ 'Pass Yds':259.5, 'Rush Yds':34.5, 'Rec Yds':0 } },
+    { name:'Lamar Jackson',   team:'BAL', stats:{ 'Pass Yds':224.5, 'Rush Yds':54.5, 'Rec Yds':0 } },
+    { name:'Tyreek Hill',     team:'MIA', stats:{ 'Pass Yds':0, 'Rush Yds':0, 'Rec Yds':84.5 } },
+    { name:'Justin Jefferson',team:'MIN', stats:{ 'Pass Yds':0, 'Rush Yds':0, 'Rec Yds':74.5 } },
+  ],
+  MLB: [
+    { name:'Aaron Judge',     team:'NYY', stats:{ Hits:1.5 } },
+    { name:'Mookie Betts',    team:'LAD', stats:{ Hits:1.5 } },
+    { name:'Ronald Acuña Jr.',team:'ATL', stats:{ Hits:1.5 } },
+    { name:'Freddie Freeman', team:'LAD', stats:{ Hits:1.5 } },
+  ],
+  NHL: [
+    { name:'Connor McDavid',  team:'EDM', stats:{ Goals:0.5 } },
+    { name:'Nathan MacKinnon',team:'COL', stats:{ Goals:0.5 } },
+    { name:'Leon Draisaitl',  team:'EDM', stats:{ Goals:0.5 } },
+  ],
+  Soccer: [
+    { name:'Erling Haaland',  team:'MCI', stats:{ Goals:0.5 } },
+    { name:'Mohamed Salah',   team:'LIV', stats:{ Goals:0.5 } },
+    { name:'Harry Kane',      team:'BAY', stats:{ Goals:0.5 } },
+  ],
+};
+
+function getStarProps(sport, gameName) {
+  const stars = STAR_PLAYERS[sport] || STAR_PLAYERS['NBA'];
+  const statLabels = sport==='NFL' ? ['Pass Yds','Rec Yds','Rush Yds'] : sport==='MLB' ? ['Hits'] : sport==='NHL'||sport==='Soccer' ? ['Goals'] : ['Points','Rebounds','Assists'];
+  return stars.slice(0,6).flatMap(player =>
+    statLabels.filter(stat => (player.stats[stat]||0) > 0).slice(0,1).map(stat => ({
+      id:`${player.name}-${stat}-fallback`,
+      playerName: player.name, team: player.team, sport, statLabel: stat,
+      line: player.stats[stat] || (PROP_DEFAULTS[stat]?.[1]||9.5),
+      overOdds:'-115', underOdds:'-105', game: gameName, currentVal:0,
+    }))
+  );
+}
+
+const PROP_DEFAULTS = {
+  'Points':     [14.5,18.5,22.5,26.5],
+  'Rebounds':   [4.5,6.5,8.5,10.5],
+  'Assists':    [3.5,5.5,7.5,9.5],
+  'Pass Yds':   [199.5,224.5,249.5,274.5],
+  'Rush Yds':   [49.5,64.5,74.5,89.5],
+  'Rec Yds':    [34.5,49.5,64.5,79.5],
+  'Hits':       [0.5,1.5],
+  'Goals':      [0.5],
+  'Shots':      [2.5,3.5],
+};
+
+function pickLine(statLabel, liveVal) {
+  const defaults = PROP_DEFAULTS[statLabel] || [9.5];
+  if (liveVal > 0) {
+    const rounded = Math.round(liveVal * 2) / 2;
+    return Math.max(0.5, rounded + (Math.random() > 0.5 ? 0.5 : -0.5));
+  }
+  return defaults[Math.floor(Math.random() * defaults.length)];
+}
+
+function extractProps(data, sport, gameName) {
+  const props = [];
+  const teamGroups = data?.boxscore?.players || [];
+
+  const STAT_MAP = {
+    NBA: [
+      { groupMatch:'general', statKey:'PTS', label:'Points' },
+      { groupMatch:'general', statKey:'REB', label:'Rebounds' },
+      { groupMatch:'general', statKey:'AST', label:'Assists' },
+    ],
+    NFL: [
+      { groupMatch:'passing',   statKey:'YDS', label:'Pass Yds' },
+      { groupMatch:'rushing',   statKey:'YDS', label:'Rush Yds' },
+      { groupMatch:'receiving', statKey:'YDS', label:'Rec Yds' },
+    ],
+    MLB: [
+      { groupMatch:'batting', statKey:'H', label:'Hits' },
+    ],
+    NHL: [
+      { groupMatch:'skater', statKey:'G', label:'Goals' },
+    ],
+    Soccer: [
+      { groupMatch:'general', statKey:'G', label:'Goals' },
+    ],
+  };
+
+  for (const teamData of teamGroups) {
+    const team = teamData.team?.abbreviation || teamData.team?.shortDisplayName || '';
+    const sportMap = STAT_MAP[sport] || STAT_MAP['NBA'];
+
+    for (const mapping of sportMap) {
+      const statGroup = (teamData.statistics||[]).find(sg =>
+        (sg.name||'').toLowerCase().includes(mapping.groupMatch.toLowerCase())
+      );
+      if (!statGroup) continue;
+
+      const keys = statGroup.keys || statGroup.labels || [];
+      const statIdx = keys.findIndex(k => k.toUpperCase() === mapping.statKey.toUpperCase());
+      if (statIdx < 0) continue;
+
+      for (const row of (statGroup.athletes||[]).slice(0,4)) {
+        const name = row.athlete?.displayName;
+        if (!name) continue;
+        const raw = row.stats?.[statIdx] ?? '0';
+        const val = parseFloat(String(raw).split(/[-/]/)[0]) || 0;
+        const line = pickLine(mapping.label, val);
+        const overOdds = Math.random() > 0.5 ? '-115' : '-110';
+        const underOdds = Math.random() > 0.5 ? '-105' : '-110';
+        props.push({
+          id: `${row.athlete?.id||name}-${mapping.label}`,
+          playerName: name, team, sport,
+          statLabel: mapping.label, currentVal: val, line,
+          overOdds, underOdds, game: gameName,
+        });
+      }
+    }
+    if (props.length >= 10) break;
+  }
+
+  return props.slice(0,12);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PARLAY GENERATORS
+// ─────────────────────────────────────────────────────────────────────────────
+function fmtOdds(n) { return n > 0 ? `+${n}` : `${n}`; }
+
+function generateMLParlays(games, sport) {
+  if (!games.length) return [];
+  const parlays = [];
+  const favs = games.filter(g => g.homeImp > 0.56 || g.awayImp > 0.56);
+
+  if (favs.length >= 2) {
+    const legs = favs.slice(0,3).map(g => {
+      const pickHome = g.homeImp >= g.awayImp;
+      return { player: pickHome?g.home:g.away, prop:'Moneyline', line:'', pick:'Win', game:`${g.away} @ ${g.home}`, odds: fmtOdds(pickHome?g.homeOdds:g.awayOdds) };
+    });
+    const c = calcParlayOdds(legs.map(l=>l.odds));
+    parlays.push({ id:`safe-${sport}`, tier:'safe', sport, confidence:Math.min(92,76+favs.length), odds:c.american, payout:`$${c.payout+100}`, legs });
+  }
+  if (games.length >= 3) {
+    const legs = games.slice(0,4).map((g,i) => {
+      const ph = i%2===0;
+      return { player: ph?g.home:g.away, prop:'Moneyline', line:'', pick:'Win', game:`${g.away} @ ${g.home}`, odds: fmtOdds(ph?g.homeOdds:g.awayOdds) };
+    });
+    const c = calcParlayOdds(legs.map(l=>l.odds));
+    parlays.push({ id:`risky-${sport}`, tier:'risky', sport, confidence:Math.max(42,68-legs.length*5), odds:c.american, payout:`$${c.payout+100}`, legs });
+  }
+  const dogs = games.filter(g => g.awayImp >= g.homeImp);
+  if (dogs.length >= 3) {
+    const legs = dogs.slice(0,5).map(g => ({ player:g.away, prop:'ML Upset', line:'', pick:'Win', game:`${g.away} @ ${g.home}`, odds:fmtOdds(g.awayOdds) }));
+    const c = calcParlayOdds(legs.map(l=>l.odds));
+    parlays.push({ id:`longshot-${sport}`, tier:'longshot', sport, confidence:Math.max(8,35-legs.length*4), odds:c.american, payout:`$${c.payout+100}`, legs });
+  }
+  return parlays;
+}
+
+function generatePropParlays(propsByGame, sport) {
+  const allProps = Object.values(propsByGame).flat();
+  if (allProps.length < 2) return [];
+  const parlays = [];
+
+  // Safe prop parlay: 2-3 legs, lower lines (unders on modest players)
+  const safeLegs = allProps.slice(0,3).map(p => ({
+    player: p.playerName, prop: p.statLabel, line: String(p.line),
+    pick: 'Over', game: p.game, odds: p.overOdds,
+  }));
+  if (safeLegs.length >= 2) {
+    const c = calcParlayOdds(safeLegs.map(l=>l.odds));
+    parlays.push({ id:`prop-safe-${sport}`, tier:'safe', type:'prop', sport, confidence:78, odds:c.american, payout:`$${c.payout+100}`, legs:safeLegs });
+  }
+
+  // Risky prop parlay: 4 legs mixed over/under
+  if (allProps.length >= 4) {
+    const riskyLegs = allProps.slice(0,4).map((p,i) => ({
+      player: p.playerName, prop: p.statLabel, line: String(p.line),
+      pick: i%2===0?'Over':'Under', game: p.game, odds: i%2===0?p.overOdds:p.underOdds,
+    }));
+    const c = calcParlayOdds(riskyLegs.map(l=>l.odds));
+    parlays.push({ id:`prop-risky-${sport}`, tier:'risky', type:'prop', sport, confidence:55, odds:c.american, payout:`$${c.payout+100}`, legs:riskyLegs });
+  }
+
+  return parlays;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SHARED UI
+// ─────────────────────────────────────────────────────────────────────────────
+const tierColor = t => ({ safe:'var(--safe)', risky:'var(--risky)', longshot:'var(--longshot)' }[t] || 'var(--prop)');
+const tierDim   = t => ({ safe:'var(--safe-dim)', risky:'var(--risky-dim)', longshot:'var(--longshot-dim)' }[t] || 'var(--prop-dim)');
+
+function Spinner({ size=16, color='var(--blue)' }) {
+  return <div style={{ width:size, height:size, border:`2px solid ${color}33`, borderTopColor:color, borderRadius:'50%', animation:'spin 0.8s linear infinite', flexShrink:0 }} />;
+}
+function APIBadge({ loading, error, lastUpdated }) {
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:6, fontSize:10, fontFamily:'var(--mono)', color:error?'var(--longshot)':loading?'var(--muted)':'var(--safe)' }}>
+      {loading ? <Spinner size={8}/> : error ? '✕' : '●'}
+      <span style={{ color:'var(--muted2)' }}>ESPN</span>
+      {lastUpdated && !loading && <span style={{ color:'var(--muted)' }}>{lastUpdated.toLocaleTimeString()}</span>}
+    </div>
+  );
+}
+function ConfidenceBar({ value, tier }) {
+  return (
+    <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+      <div style={{ flex:1, height:4, background:'var(--border)', borderRadius:4, overflow:'hidden' }}>
+        <div style={{ width:`${value}%`, height:'100%', background:tierColor(tier), borderRadius:4, transition:'width 1s ease' }} />
+      </div>
+      <span style={{ fontSize:11, fontFamily:'var(--mono)', color:tierColor(tier), fontWeight:500 }}>{value}%</span>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LIVE TICKER
+// ─────────────────────────────────────────────────────────────────────────────
+function LiveTicker({ liveGames }) {
+  const items = liveGames.length
+    ? liveGames.map(g => `${g.logo} ${g.away} ${g.awayScore} – ${g.home} ${g.homeScore}  ${g.period}`)
+    : ['Fetching live scores from ESPN…'];
+  const doubled = [...items, ...items];
+  return (
+    <div style={{ background:'#080f1e', borderBottom:'1px solid var(--border)', height:34, overflow:'hidden', display:'flex', alignItems:'center', flexShrink:0 }}>
+      <div style={{ background:'var(--blue)', color:'#fff', fontSize:10, fontWeight:700, letterSpacing:'0.08em', padding:'0 12px', height:'100%', display:'flex', alignItems:'center', whiteSpace:'nowrap', flexShrink:0 }}>● LIVE</div>
+      <div style={{ overflow:'hidden', flex:1, height:'100%' }}>
+        <div key={items.length} style={{ display:'flex', alignItems:'center', height:'100%', animation:'ticker 50s linear infinite', whiteSpace:'nowrap' }}>
+          {doubled.map((item,i) => <span key={i} style={{ fontSize:12, color:'var(--muted2)', paddingRight:56, fontFamily:'var(--mono)' }}>{item}</span>)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TOP NAV
+// ─────────────────────────────────────────────────────────────────────────────
+function TopNav({ screen, setScreen, slipCount, onSlipOpen, espnStatus }) {
+  return (
+    <div style={{ background:'var(--panel)', borderBottom:'1px solid var(--border)', display:'flex', alignItems:'center', padding:'0 24px', height:56, gap:8, flexShrink:0 }}>
+      <div style={{ display:'flex', alignItems:'center', gap:8, marginRight:24 }}>
+        <div style={{ width:28, height:28, borderRadius:6, background:'var(--blue)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:14, animation:'glow 3s ease-in-out infinite' }}>⚡</div>
+        <span style={{ fontWeight:700, fontSize:16, letterSpacing:'-0.02em' }}>Parlay<span style={{ color:'var(--blue)' }}>Edge</span></span>
+      </div>
+      {[['home','📊 Feed'],['live','🔴 Live'],['profile','👤 Profile']].map(([id,label]) => (
+        <button key={id} onClick={() => setScreen(id)} style={{ padding:'6px 16px', borderRadius:8, fontSize:13, fontWeight:500, background:screen===id?'var(--blue-glow)':'transparent', color:screen===id?'var(--blue)':'var(--muted2)', border:`1px solid ${screen===id?'var(--blue-dim)':'transparent'}`, transition:'all 0.2s' }}>{label}</button>
+      ))}
+      <div style={{ flex:1 }} />
+      <div style={{ display:'flex', alignItems:'center', gap:10, padding:'5px 12px', background:'var(--card)', border:'1px solid var(--border)', borderRadius:8 }}>
+        <APIBadge {...espnStatus} />
+      </div>
+      <button onClick={onSlipOpen} style={{ position:'relative', padding:'6px 16px', borderRadius:8, fontSize:13, fontWeight:600, background:slipCount>0?'var(--blue)':'var(--card)', color:slipCount>0?'#fff':'var(--muted2)', border:`1px solid ${slipCount>0?'var(--blue)':'var(--border)'}`, transition:'all 0.2s' }}>
+        🎯 Slip
+        {slipCount>0 && <span style={{ position:'absolute', top:-6, right:-6, background:'var(--longshot)', color:'#fff', width:18, height:18, borderRadius:'50%', fontSize:10, fontWeight:700, display:'flex', alignItems:'center', justifyContent:'center' }}>{slipCount}</span>}
+      </button>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PARLAY CARD
+// ─────────────────────────────────────────────────────────────────────────────
+function ParlayCard({ parlay, onAdd, added }) {
+  const [expanded, setExpanded] = useState(false);
+  const tc = tierColor(parlay.tier);
+  const isProp = parlay.type === 'prop';
+  return (
+    <div style={{ background:expanded?'var(--card-hover)':'var(--card)', border:`1px solid ${expanded?tc+'44':'var(--border)'}`, borderRadius:12, overflow:'hidden', transition:'all 0.2s' }}>
+      <div style={{ height:3, background:`linear-gradient(90deg,${tc},${tc}55)` }} />
+      <div style={{ padding:'14px 16px' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:10 }}>
+          <span style={{ background:tierDim(parlay.tier), color:tc, fontSize:10, fontWeight:700, letterSpacing:'0.06em', padding:'3px 8px', borderRadius:12 }}>{parlay.tier.toUpperCase()}</span>
+          {isProp && <span style={{ background:'var(--prop-dim)', color:'var(--prop)', fontSize:10, fontWeight:700, padding:'3px 8px', borderRadius:12 }}>PROPS</span>}
+          <span style={{ fontSize:11, color:'var(--muted)' }}>{parlay.sport} · {parlay.legs.length}-leg</span>
+          <div style={{ flex:1 }} />
+          <span style={{ fontFamily:'var(--mono)', fontSize:15, fontWeight:600, color:tc }}>{parlay.odds}</span>
+        </div>
+        <div style={{ marginBottom:10 }}>
+          <div style={{ display:'flex', justifyContent:'space-between', marginBottom:4 }}>
+            <span style={{ fontSize:11, color:'var(--muted)' }}>AI Confidence</span>
+            <span style={{ fontSize:11, color:'var(--muted)', fontFamily:'var(--mono)' }}>$100 → {parlay.payout}</span>
+          </div>
+          <ConfidenceBar value={parlay.confidence} tier={parlay.tier} />
+        </div>
+        <div style={{ display:'flex', flexDirection:'column', gap:4, marginBottom:12 }}>
+          {(expanded ? parlay.legs : parlay.legs.slice(0,2)).map((leg,i) => (
+            <div key={i} style={{ display:'flex', alignItems:'center', gap:8, padding:'6px 10px', background:'var(--bg)', borderRadius:8, fontSize:12 }}>
+              <span style={{ color:tc, fontWeight:700, fontSize:10, width:14 }}>{i+1}</span>
+              <span style={{ fontWeight:600, flex:1, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{leg.player}</span>
+              <span style={{ color:'var(--muted2)', whiteSpace:'nowrap', fontSize:11 }}>{leg.pick} {leg.prop !== 'Moneyline' && leg.prop !== 'ML Upset' ? `${leg.prop} ${leg.line}` : ''}</span>
+              <span style={{ fontFamily:'var(--mono)', fontSize:11, color:'var(--muted)', marginLeft:4 }}>{leg.odds}</span>
+            </div>
+          ))}
+          {parlay.legs.length > 2 && <button onClick={() => setExpanded(x=>!x)} style={{ fontSize:11, color:'var(--muted)', textAlign:'left', padding:'3px 10px' }}>{expanded ? 'Show less ↑' : `+${parlay.legs.length-2} more →`}</button>}
+        </div>
+        <div style={{ display:'flex', gap:8 }}>
+          <button onClick={onAdd} style={{ flex:1, padding:'8px 0', borderRadius:8, fontSize:12, fontWeight:600, background:added?tierDim(parlay.tier):'var(--blue)', color:added?tc:'#fff', border:`1px solid ${added?tc:'var(--blue)'}`, transition:'all 0.2s' }}>
+            {added ? '✓ Added to Slip' : '+ Add to Slip'}
+          </button>
+          <button style={{ padding:'8px 12px', borderRadius:8, fontSize:12, color:'var(--muted2)', border:'1px solid var(--border)', background:'var(--bg)' }}>♡</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// BET SLIP
+// ─────────────────────────────────────────────────────────────────────────────
+function BetSlip({ slip, customLegs, allParlays, onToggleParlay, onRemoveCustom, onClose, defaultStake }) {
+  const [stake, setStake] = useState(defaultStake || 100);
+  const selectedParlays = allParlays.filter(p => slip.includes(p.id));
+  const allLegs = [...selectedParlays.flatMap(p => p.legs), ...customLegs];
+  const allOdds = allLegs.map(l => l.odds);
+  const combined = useMemo(() => allOdds.length ? calcParlayOdds(allOdds) : null, [allLegs.length]);
+  const payout = combined ? calcPayout(allOdds, stake) : 0;
+  const totalCount = selectedParlays.length + customLegs.length;
+
+  return (
+    <div style={{ position:'fixed', right:0, top:0, bottom:0, width:380, background:'var(--panel)', borderLeft:'1px solid var(--border)', display:'flex', flexDirection:'column', zIndex:100, animation:'slideIn 0.25s ease' }}>
+      <div style={{ padding:'18px 20px 14px', borderBottom:'1px solid var(--border)', display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:8 }}>
+          <span style={{ fontWeight:700, fontSize:16 }}>🎯 Bet Slip</span>
+          {totalCount > 0 && <span style={{ background:'var(--blue)', color:'#fff', fontSize:11, borderRadius:10, padding:'1px 8px' }}>{allLegs.length} legs</span>}
+        </div>
+        <button onClick={onClose} style={{ color:'var(--muted)', fontSize:18 }}>✕</button>
+      </div>
+
+      <div style={{ flex:1, overflow:'auto', padding:16, display:'flex', flexDirection:'column', gap:10 }}>
+        {totalCount === 0 && (
+          <div style={{ textAlign:'center', color:'var(--muted)', fontSize:13, marginTop:40 }}>
+            <div style={{ fontSize:32, marginBottom:12 }}>🎯</div>
+            <div>Add parlays from the feed</div>
+            <div style={{ marginTop:6, fontSize:11 }}>or click props on any game card</div>
+          </div>
+        )}
+
+        {/* AI parlays */}
+        {selectedParlays.map(p => (
+          <div key={p.id} style={{ background:'var(--card)', borderRadius:10, padding:12, border:`1px solid ${tierColor(p.tier)}33` }}>
+            <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:6 }}>
+              <span style={{ fontSize:12, fontWeight:600, color:tierColor(p.tier) }}>{p.tier.toUpperCase()} {p.type==='prop'?'PROPS':'ML'} — {p.sport}</span>
+              <button onClick={() => onToggleParlay(p.id)} style={{ color:'var(--muted)', fontSize:14 }}>✕</button>
+            </div>
+            {p.legs.map((l,i) => (
+              <div key={i} style={{ fontSize:11, color:'var(--muted)', padding:'2px 0', display:'flex', gap:6 }}>
+                <span style={{ color:tierColor(p.tier) }}>•</span>
+                <span style={{ flex:1 }}>{l.player} {l.pick} {l.prop!=='Moneyline'&&l.prop!=='ML Upset'?`${l.prop} ${l.line}`:''}</span>
+                <span style={{ fontFamily:'var(--mono)', color:'var(--muted2)' }}>{l.odds}</span>
+              </div>
+            ))}
+            <div style={{ display:'flex', justifyContent:'space-between', marginTop:8, paddingTop:8, borderTop:'1px solid var(--border)' }}>
+              <span style={{ fontFamily:'var(--mono)', fontSize:12, color:tierColor(p.tier) }}>{p.odds}</span>
+              <span style={{ fontSize:11, color:'var(--muted)' }}>Conf {p.confidence}%</span>
+            </div>
+          </div>
+        ))}
+
+        {/* Custom prop legs */}
+        {customLegs.length > 0 && (
+          <div style={{ background:'var(--card)', borderRadius:10, padding:12, border:'1px solid var(--prop)33' }}>
+            <div style={{ fontSize:12, fontWeight:600, color:'var(--prop)', marginBottom:8, display:'flex', alignItems:'center', justifyContent:'space-between' }}>
+              <span>✋ CUSTOM PROP LEGS</span>
+              <span style={{ fontFamily:'var(--mono)', fontSize:11, color:'var(--muted)' }}>{customLegs.length} legs</span>
+            </div>
+            {customLegs.map((l,i) => (
+              <div key={i} style={{ fontSize:11, padding:'4px 0', display:'flex', gap:6, alignItems:'center' }}>
+                <span style={{ color:'var(--prop)' }}>•</span>
+                <span style={{ flex:1 }}>{l.player} {l.pick} {l.prop} {l.line}</span>
+                <span style={{ fontFamily:'var(--mono)', color:'var(--muted2)', marginRight:6 }}>{l.odds}</span>
+                <button onClick={() => onRemoveCustom(i)} style={{ color:'var(--muted)', fontSize:12 }}>✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {allLegs.length > 0 && (
+        <div style={{ padding:16, borderTop:'1px solid var(--border)' }}>
+          <div style={{ marginBottom:10 }}>
+            <label style={{ fontSize:11, color:'var(--muted)', display:'block', marginBottom:6 }}>Wager</label>
+            <div style={{ display:'flex', alignItems:'center', background:'var(--card)', border:'1px solid var(--border)', borderRadius:8, overflow:'hidden' }}>
+              <span style={{ padding:'10px 12px', color:'var(--muted)', fontSize:14 }}>$</span>
+              <input type="number" value={stake} onChange={e => setStake(Number(e.target.value))} style={{ flex:1, background:'transparent', border:'none', outline:'none', color:'var(--text)', fontSize:15, fontWeight:600, padding:'10px 8px', fontFamily:'var(--mono)' }} />
+            </div>
+          </div>
+          <div style={{ background:'var(--card)', borderRadius:8, padding:'10px 14px', marginBottom:10 }}>
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, marginBottom:4 }}>
+              <span style={{ color:'var(--muted)' }}>Combined Odds</span>
+              <span style={{ fontFamily:'var(--mono)', color:'var(--blue)' }}>{combined?.american||'—'}</span>
+            </div>
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, marginBottom:4 }}>
+              <span style={{ color:'var(--muted)' }}>Total Legs</span>
+              <span style={{ fontFamily:'var(--mono)' }}>{allLegs.length}</span>
+            </div>
+            <div style={{ display:'flex', justifyContent:'space-between', fontSize:14, fontWeight:700, paddingTop:8, borderTop:'1px solid var(--border)' }}>
+              <span style={{ color:'var(--muted)' }}>Est. Payout</span>
+              <span style={{ fontFamily:'var(--mono)', color:'var(--safe)' }}>${payout.toLocaleString()}</span>
+            </div>
+          </div>
+          <button style={{ width:'100%', padding:'12px 0', borderRadius:10, fontSize:14, fontWeight:700, background:'var(--blue)', color:'#fff', border:'none' }}>Place Bet →</button>
+          <p style={{ fontSize:10, color:'var(--muted)', textAlign:'center', marginTop:8 }}>Demo only. Odds from ESPN game data.</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GAME PROPS PANEL (expanded inside live card)
+// ─────────────────────────────────────────────────────────────────────────────
+function GamePropsPanel({ game, onAddLeg }) {
+  const [props, setProps] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [added, setAdded] = useState({});
+
+  useEffect(() => {
+    const sc = SPORT_CONFIG.find(s => s.label === game.sport);
+    if (!sc) { setLoading(false); return; }
+    const url = `${sc.summaryBase}${game.id}`;
+    fetch(url)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        const extracted = data ? extractProps(data, game.sport, `${game.away} @ ${game.home}`) : [];
+        setProps(extracted);
+        setLoading(false);
+      })
+      .catch(() => setLoading(false));
+  }, [game.id]);
+
+  const handleAdd = (prop, pick) => {
+    const key = `${prop.id}-${pick}`;
+    if (added[key]) return;
+    const leg = {
+      player: prop.playerName, prop: prop.statLabel, line: String(prop.line),
+      pick, game: `${game.away} @ ${game.home}`,
+      odds: pick === 'Over' ? prop.overOdds : prop.underOdds,
+    };
+    onAddLeg(leg);
+    setAdded(a => ({ ...a, [key]: true }));
+  };
+
+  return (
+    <div style={{ borderTop:'1px solid var(--border)', padding:'12px 14px', background:'#0a1220', animation:'propIn 0.3s ease forwards' }}>
+      <div style={{ fontSize:11, fontWeight:700, color:'var(--prop)', letterSpacing:'0.06em', marginBottom:10, display:'flex', alignItems:'center', gap:6 }}>
+        ✦ PLAYER PROPS
+        <span style={{ fontSize:10, color:'var(--muted)', fontWeight:400 }}>Click Over/Under to add to slip</span>
+      </div>
+
+      {loading && <div style={{ display:'flex', alignItems:'center', gap:8, color:'var(--muted)', fontSize:12, padding:'8px 0' }}><Spinner size={12} color="var(--prop)"/>Loading props…</div>}
+
+      {!loading && !props.length && (
+        <div style={{ fontSize:12, color:'var(--muted)', padding:'8px 0' }}>
+          {game.isFinal ? 'Game completed. No live props available.' : 'Props available once game is in progress.'}
+        </div>
+      )}
+
+      {!loading && props.length > 0 && (
+        <div style={{ display:'flex', flexDirection:'column', gap:6 }}>
+          {props.map(p => {
+            const overKey = `${p.id}-Over`, underKey = `${p.id}-Under`;
+            return (
+              <div key={p.id} style={{ display:'flex', alignItems:'center', gap:8 }}>
+                <div style={{ flex:1, minWidth:0 }}>
+                  <div style={{ fontSize:12, fontWeight:600, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{p.playerName}</div>
+                  <div style={{ fontSize:10, color:'var(--muted)' }}>{p.team} · {p.statLabel}</div>
+                </div>
+                <div style={{ fontSize:12, fontFamily:'var(--mono)', color:'var(--muted2)', width:28, textAlign:'center' }}>{p.line}</div>
+                <button onClick={() => handleAdd(p,'Over')} style={{ padding:'5px 10px', borderRadius:7, fontSize:11, fontWeight:600, background:added[overKey]?'var(--safe-dim)':'var(--bg)', color:added[overKey]?'var(--safe)':'var(--muted2)', border:`1px solid ${added[overKey]?'var(--safe)44':'var(--border)'}`, transition:'all 0.15s', whiteSpace:'nowrap' }}>
+                  {added[overKey]?'✓':''} O {p.overOdds}
+                </button>
+                <button onClick={() => handleAdd(p,'Under')} style={{ padding:'5px 10px', borderRadius:7, fontSize:11, fontWeight:600, background:added[underKey]?'rgba(255,77,109,0.12)':'var(--bg)', color:added[underKey]?'var(--longshot)':'var(--muted2)', border:`1px solid ${added[underKey]?'var(--longshot)44':'var(--border)'}`, transition:'all 0.15s', whiteSpace:'nowrap' }}>
+                  {added[underKey]?'✓':''} U {p.underOdds}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HOME SCREEN
+// ─────────────────────────────────────────────────────────────────────────────
+function HomeScreen({ refreshMs, slip, onToggleParlay, onESPNStatus }) {
+  const [activeSport, setActiveSport] = useState('All');
+  const [allGames, setAllGames] = useState([]);
+  const [status, setStatus] = useState({ loading:true, error:null, lastUpdated:null });
+
+  const fetchAll = useCallback(async () => {
+    setStatus(s => ({ ...s, loading:true }));
+    const results = [];
+    for (const sc of SPORT_CONFIG) {
+      try {
+        const res = await fetch(sc.espn);
+        if (!res.ok) continue;
+        const json = await res.json();
+        results.push(...transformESPN(json, sc.label, sc.emoji));
+      } catch {}
+    }
+    setAllGames(results);
+    const s = { loading:false, error:null, lastUpdated:new Date() };
+    setStatus(s);
+    onESPNStatus && onESPNStatus(s);
+  }, []);
+
+  useEffect(() => {
+    fetchAll();
+    const id = setInterval(fetchAll, refreshMs||30000);
+    return () => clearInterval(id);
+  }, [fetchAll, refreshMs]);
+
+  // Fetch real player props for every live game
+  const [liveProps, setLiveProps] = useState({});
+  useEffect(() => {
+    const liveGames = allGames.filter(g => g.isLive);
+    if (!liveGames.length) return;
+    (async () => {
+      const map = {};
+      for (const game of liveGames) {
+        const sc = SPORT_CONFIG.find(s => s.label === game.sport);
+        if (!sc) continue;
+        try {
+          const res = await fetch(`${sc.summaryBase}${game.id}`);
+          if (!res.ok) continue;
+          const data = await res.json();
+          const props = extractProps(data, game.sport, `${game.away} @ ${game.home}`);
+          if (props.length) map[game.id] = props;
+        } catch {}
+      }
+      if (Object.keys(map).length) setLiveProps(map);
+    })();
+  }, [allGames]);
+
+  const { mlParlays, propParlays, liveGames, upcomingGames } = useMemo(() => {
+    const live = allGames.filter(g => g.isLive);
+    const upcoming = allGames.filter(g => !g.isLive && !g.isFinal);
+    // Use live games for parlays; fall back to upcoming if none live
+    const sourceGames = live.length ? live : upcoming;
+    const byGroup = {};
+    sourceGames.forEach(g => { if (!byGroup[g.sport]) byGroup[g.sport] = []; byGroup[g.sport].push(g); });
+    const ml = Object.entries(byGroup).flatMap(([sport,games]) => generateMLParlays(games, sport));
+    // Prop parlays: use real props if fetched, otherwise generate stubs for source games
+    const prop = Object.keys(byGroup).flatMap(sport => {
+      const games = byGroup[sport].slice(0,3);
+      const realProps = games.flatMap(g => liveProps[g.id] || []);
+      if (!realProps.length) return [];
+      return generatePropParlays({ [sport]:realProps }, sport);
+    });
+    return { mlParlays:ml, propParlays:prop, liveGames:live, upcomingGames:upcoming };
+  }, [allGames, liveProps]);
+
+  const allParlays = [...mlParlays, ...propParlays];
+  const filtered = activeSport === 'All' ? allParlays : allParlays.filter(p => p.sport === activeSport);
+  const SPORTS = ['All', ...SPORT_CONFIG.map(s => s.label)];
+
+  return (
+    <div style={{ display:'flex', flexDirection:'column', flex:1, overflow:'hidden' }}>
+      <div style={{ display:'flex', gap:8, padding:'14px 24px 0', overflowX:'auto', flexShrink:0, alignItems:'center' }}>
+        {SPORTS.map(s => (
+          <button key={s} onClick={() => setActiveSport(s)} style={{ padding:'5px 14px', borderRadius:20, fontSize:12, fontWeight:600, whiteSpace:'nowrap', background:activeSport===s?'var(--blue)':'var(--card)', color:activeSport===s?'#fff':'var(--muted2)', border:`1px solid ${activeSport===s?'var(--blue)':'var(--border)'}`, transition:'all 0.15s' }}>{s}</button>
+        ))}
+        <div style={{ flex:1 }} />
+        <button onClick={fetchAll} disabled={status.loading} style={{ padding:'5px 12px', borderRadius:20, fontSize:12, background:'var(--card)', color:'var(--muted2)', border:'1px solid var(--border)', display:'flex', alignItems:'center', gap:6 }}>
+          {status.loading ? <Spinner size={10}/> : '↻'} Refresh
+        </button>
+      </div>
+      <div style={{ display:'flex', gap:16, padding:'10px 24px', borderBottom:'1px solid var(--border)', flexShrink:0, alignItems:'center' }}>
+        <span style={{ fontSize:11, color:'var(--muted)' }}>
+          {status.loading ? 'Fetching from ESPN…' : liveGames.length
+            ? <><span style={{ color:'var(--longshot)', fontWeight:600 }}>● {liveGames.length} live</span>{` · ${mlParlays.length} ML + ${propParlays.length} prop parlays`}</>
+            : `No live games · showing ${upcomingGames.length} upcoming · ${mlParlays.length} ML + ${propParlays.length} prop parlays`}
+        </span>
+        <div style={{ flex:1 }} />
+        {status.lastUpdated && <span style={{ fontSize:11, color:'var(--muted)' }}>Updated {status.lastUpdated.toLocaleTimeString()} · every {(refreshMs||30000)/1000}s</span>}
+      </div>
+      <div style={{ flex:1, overflow:'auto', padding:24 }}>
+        {status.loading && !allGames.length && (
+          <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:'50vh', gap:16, color:'var(--muted)' }}>
+            <Spinner size={36}/><span style={{ fontSize:14 }}>Fetching live data from ESPN…</span>
+          </div>
+        )}
+        {/* Live game context banner */}
+        {!status.loading && allGames.length > 0 && (
+          <div style={{ display:'flex', gap:8, marginBottom:20, overflowX:'auto', paddingBottom:4 }}>
+            {(liveGames.length ? liveGames : upcomingGames).filter(g => activeSport==='All' || g.sport===activeSport).slice(0,6).map(g => (
+              <div key={g.id} style={{ flexShrink:0, background:'var(--card)', border:`1px solid ${g.isLive?'#4f8fff44':'var(--border)'}`, borderRadius:10, padding:'8px 14px', display:'flex', alignItems:'center', gap:10 }}>
+                <span style={{ fontSize:14 }}>{g.logo}</span>
+                <div>
+                  <div style={{ fontSize:11, fontWeight:600, whiteSpace:'nowrap' }}>{g.away} @ {g.home}</div>
+                  <div style={{ display:'flex', alignItems:'center', gap:5, marginTop:2 }}>
+                    {g.isLive && <span style={{ width:5, height:5, borderRadius:'50%', background:'var(--longshot)', animation:'pulse 1s infinite', display:'inline-block' }} />}
+                    <span style={{ fontSize:10, fontFamily:'var(--mono)', color:g.isLive?'var(--longshot)':'var(--muted)' }}>
+                      {g.isLive ? g.period : g.period}
+                    </span>
+                    {(g.isLive || g.isFinal) && <span style={{ fontSize:11, fontFamily:'var(--mono)', fontWeight:600, color:'var(--text)' }}>{g.awayScore}–{g.homeScore}</span>}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {/* ML tiers */}
+        {['safe','risky','longshot'].map(tier => {
+          const items = filtered.filter(p => p.tier===tier && p.type!=='prop');
+          if (!items.length) return null;
+          const icons = { safe:'🛡', risky:'⚡', longshot:'🎰' };
+          const descs = { safe:'Strong favourites', risky:'Balanced risk/reward', longshot:'Big upside, low probability' };
+          return (
+            <div key={tier} style={{ marginBottom:28 }}>
+              <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:12 }}>
+                <span>{icons[tier]}</span>
+                <span style={{ fontWeight:700, fontSize:15, color:tierColor(tier), textTransform:'capitalize' }}>{tier} Parlays</span>
+                <span style={{ fontSize:11, color:'var(--muted)' }}>{descs[tier]}</span>
+                <div style={{ flex:1 }} />
+                <span style={{ fontSize:11, color:'var(--muted)', fontFamily:'var(--mono)' }}>{items.length} picks</span>
+              </div>
+              <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(320px,1fr))', gap:12 }}>
+                {items.map(p => <ParlayCard key={p.id} parlay={p} onAdd={() => onToggleParlay(p.id)} added={slip.includes(p.id)} />)}
+              </div>
+            </div>
+          );
+        })}
+        {/* Prop parlays */}
+        <div style={{ marginBottom:28 }}>
+          <div style={{ display:'flex', alignItems:'center', gap:10, marginBottom:12 }}>
+            <span>✦</span>
+            <span style={{ fontWeight:700, fontSize:15, color:'var(--prop)' }}>Prop Parlays</span>
+            <span style={{ fontSize:11, color:'var(--muted)' }}>Player stat-based combos · live games only</span>
+            <div style={{ flex:1 }} />
+            {filtered.filter(p=>p.type==='prop').length > 0 && <span style={{ fontSize:11, color:'var(--muted)', fontFamily:'var(--mono)' }}>{filtered.filter(p=>p.type==='prop').length} picks</span>}
+          </div>
+          {filtered.filter(p => p.type==='prop').length > 0 ? (
+            <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(320px,1fr))', gap:12 }}>
+              {filtered.filter(p => p.type==='prop').map(p => <ParlayCard key={p.id} parlay={p} onAdd={() => onToggleParlay(p.id)} added={slip.includes(p.id)} />)}
+            </div>
+          ) : (
+            <div style={{ background:'var(--card)', border:'1px dashed var(--border)', borderRadius:12, padding:'28px 24px', textAlign:'center', color:'var(--muted)' }}>
+              <div style={{ fontSize:24, marginBottom:8 }}>✦</div>
+              <div style={{ fontSize:13, fontWeight:600, marginBottom:4 }}>No live game data available</div>
+              <div style={{ fontSize:12 }}>Prop parlays will appear here once games are in progress.</div>
+            </div>
+          )}
+        </div>
+        {!status.loading && !filtered.length && (
+          <div style={{ textAlign:'center', color:'var(--muted)', marginTop:60 }}>
+            <div style={{ fontSize:32, marginBottom:12 }}>🏟</div>
+            <div style={{ fontSize:14 }}>No {activeSport==='All'?'':activeSport+' '}games live right now.</div>
+            <div style={{ fontSize:12, marginTop:6 }}>Check back when games are in progress, or browse the <button onClick={()=>{}} style={{ color:'var(--blue)', background:'none', border:'none', cursor:'pointer', fontSize:12 }}>Live tab</button> for upcoming matchups.</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LIVE SCREEN
+// ─────────────────────────────────────────────────────────────────────────────
+function LiveScreen({ onAddCustomLeg }) {
+  const [allGames, setAllGames] = useState([]);
+  const [status, setStatus] = useState({ loading:true, error:null, lastUpdated:null });
+  const [activeSport, setActiveSport] = useState('All');
+  const [expandedProps, setExpandedProps] = useState({});
+
+  const fetchESPN = useCallback(async () => {
+    setStatus(s => ({ ...s, loading:true }));
+    const results = [];
+    for (const sc of SPORT_CONFIG) {
+      try {
+        const res = await fetch(sc.espn);
+        if (!res.ok) continue;
+        results.push(...transformESPN(await res.json(), sc.label, sc.emoji));
+      } catch {}
+    }
+    setAllGames(results);
+    setStatus({ loading:false, error:null, lastUpdated:new Date() });
+  }, []);
+
+  useEffect(() => {
+    fetchESPN();
+    const id = setInterval(fetchESPN, 30000);
+    return () => clearInterval(id);
+  }, [fetchESPN]);
+
+  const liveGames = allGames.filter(g => g.isLive);
+  const visible = activeSport==='All' ? allGames : allGames.filter(g => g.sport===activeSport);
+  const SPORTS = ['All', ...SPORT_CONFIG.map(s => s.label)];
+  const toggleProps = id => setExpandedProps(e => ({ ...e, [id]: !e[id] }));
+
+  return (
+    <div style={{ display:'flex', flexDirection:'column', flex:1, overflow:'hidden' }}>
+      <div style={{ display:'flex', gap:8, padding:'14px 24px 0', overflowX:'auto', flexShrink:0, alignItems:'center' }}>
+        {SPORTS.map(s => (
+          <button key={s} onClick={() => setActiveSport(s)} style={{ padding:'5px 14px', borderRadius:20, fontSize:12, fontWeight:600, whiteSpace:'nowrap', background:activeSport===s?'var(--blue)':'var(--card)', color:activeSport===s?'#fff':'var(--muted2)', border:`1px solid ${activeSport===s?'var(--blue)':'var(--border)'}` }}>{s}</button>
+        ))}
+        <div style={{ flex:1 }} />
+        <button onClick={fetchESPN} style={{ padding:'5px 12px', borderRadius:20, fontSize:12, background:'var(--card)', color:'var(--muted2)', border:'1px solid var(--border)', display:'flex', alignItems:'center', gap:6 }}>
+          {status.loading ? <Spinner size={10}/> : '↻'} Refresh
+        </button>
+      </div>
+      <div style={{ padding:'10px 24px', borderBottom:'1px solid var(--border)', display:'flex', gap:16, flexShrink:0, alignItems:'center' }}>
+        <span style={{ fontSize:11, color:'var(--safe)', fontWeight:600 }}>● {liveGames.length} Live Now</span>
+        <span style={{ fontSize:11, color:'var(--muted)' }}>{allGames.length} total games</span>
+        <span style={{ fontSize:11, color:'var(--prop)' }}>✦ Click "Props" on any game card</span>
+        {status.lastUpdated && <span style={{ fontSize:11, color:'var(--muted)', marginLeft:'auto' }}>Updated {status.lastUpdated.toLocaleTimeString()}</span>}
+      </div>
+      <div style={{ flex:1, overflow:'auto', padding:24 }}>
+        {status.loading && !allGames.length && (
+          <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:'50vh', gap:16, color:'var(--muted)' }}>
+            <Spinner size={36}/><span style={{ fontSize:14 }}>Fetching from ESPN…</span>
+          </div>
+        )}
+        {!status.loading && !visible.length && (
+          <div style={{ textAlign:'center', color:'var(--muted)', marginTop:60, fontSize:14 }}>No games found for this sport today.</div>
+        )}
+        <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fill,minmax(320px,1fr))', gap:14, alignItems:'start' }}>
+          {visible.map(game => (
+            <div key={game.id} style={{ background:'var(--card)', border:`1px solid ${game.isLive?'#4f8fff44':'var(--border)'}`, borderRadius:12, overflow:'hidden' }}>
+              {/* Score header */}
+              <div style={{ padding:16 }}>
+                <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:10 }}>
+                  <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+                    <span>{game.logo}</span>
+                    <span style={{ fontSize:11, fontWeight:600, color:'var(--muted2)' }}>{game.sport}</span>
+                  </div>
+                  <div style={{ display:'flex', alignItems:'center', gap:6 }}>
+                    {game.isLive && <span style={{ width:6, height:6, borderRadius:'50%', background:'var(--longshot)', animation:'pulse 1s infinite', display:'inline-block' }} />}
+                    <span style={{ fontSize:11, fontWeight:600, color:game.isLive?'var(--longshot)':game.isFinal?'var(--muted)':'var(--blue)' }}>
+                      {game.isLive?'LIVE':game.isFinal?'FINAL':'UPCOMING'}
+                    </span>
+                    <span style={{ fontSize:11, color:'var(--muted)', fontFamily:'var(--mono)', marginLeft:2 }}>{game.period}</span>
+                  </div>
+                </div>
+                <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:10 }}>
+                  <div>
+                    <div style={{ fontSize:12, color:'var(--muted2)', marginBottom:2 }}>{game.away}</div>
+                    <div style={{ fontFamily:'var(--mono)', fontSize:26, fontWeight:600 }}>{game.awayScore}</div>
+                    {game.awayRecord && <div style={{ fontSize:10, color:'var(--muted)', fontFamily:'var(--mono)' }}>{game.awayRecord}</div>}
+                  </div>
+                  <span style={{ color:'var(--muted)', fontSize:12 }}>@</span>
+                  <div style={{ textAlign:'right' }}>
+                    <div style={{ fontSize:12, color:'var(--muted2)', marginBottom:2 }}>{game.home}</div>
+                    <div style={{ fontFamily:'var(--mono)', fontSize:26, fontWeight:600 }}>{game.homeScore}</div>
+                    {game.homeRecord && <div style={{ fontSize:10, color:'var(--muted)', fontFamily:'var(--mono)' }}>{game.homeRecord}</div>}
+                  </div>
+                </div>
+                {/* Odds row + Props toggle */}
+                <div style={{ display:'flex', gap:6 }}>
+                  {[{l:game.away,o:game.awayOdds},{l:game.home,o:game.homeOdds}].map((item,i) => (
+                    <div key={i} style={{ flex:1, background:'var(--bg)', borderRadius:8, padding:'5px 8px', textAlign:'center' }}>
+                      <div style={{ fontSize:10, color:'var(--muted)', marginBottom:2, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{item.l}</div>
+                      <div style={{ fontFamily:'var(--mono)', fontSize:12, fontWeight:500, color:'var(--blue)' }}>{item.o > 0 ? `+${item.o}` : item.o}</div>
+                    </div>
+                  ))}
+                  <button onClick={() => toggleProps(game.id)} style={{ flex:1, background:expandedProps[game.id]?'var(--prop-dim)':'var(--bg)', border:`1px solid ${expandedProps[game.id]?'var(--prop)44':'var(--border)'}`, borderRadius:8, padding:'5px 8px', textAlign:'center', transition:'all 0.2s' }}>
+                    <div style={{ fontSize:10, color:expandedProps[game.id]?'var(--prop)':'var(--muted)', marginBottom:2 }}>Props</div>
+                    <div style={{ fontSize:12, color:expandedProps[game.id]?'var(--prop)':'var(--muted2)' }}>{expandedProps[game.id]?'▲':'✦'}</div>
+                  </button>
+                </div>
+              </div>
+              {/* Expandable props */}
+              {expandedProps[game.id] && <GamePropsPanel game={game} onAddLeg={onAddCustomLeg} />}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROFILE SCREEN
+// ─────────────────────────────────────────────────────────────────────────────
+function ProfileScreen() {
+  const [tab, setTab] = useState('stats');
+  const stats = [
+    {label:'Total Bets',val:'284',icon:'🎯'},{label:'Win Rate',val:'38%',icon:'📈'},
+    {label:'Total Profit',val:'+$1,240',icon:'💰'},{label:'Best Parlay',val:'+$820',icon:'🏆'},
+    {label:'Current Streak',val:'4W',icon:'🔥'},{label:'Avg Odds',val:'+320',icon:'📊'},
+  ];
+  return (
+    <div style={{ flex:1, overflow:'auto', padding:24, maxWidth:800, margin:'0 auto', width:'100%' }}>
+      <div style={{ display:'flex', alignItems:'center', gap:20, marginBottom:28, padding:24, background:'var(--card)', border:'1px solid var(--border)', borderRadius:16 }}>
+        <div style={{ width:72, height:72, borderRadius:'50%', background:'linear-gradient(135deg,var(--blue),#7b5ea7)', display:'flex', alignItems:'center', justifyContent:'center', fontSize:28, fontWeight:700 }}>JD</div>
+        <div>
+          <div style={{ fontSize:20, fontWeight:700, marginBottom:2 }}>John Doe</div>
+          <div style={{ fontSize:13, color:'var(--muted)', marginBottom:6 }}>@johndoe · Member since Jan 2024</div>
+          <div style={{ display:'flex', gap:8 }}>
+            <span style={{ background:'var(--blue-glow)', color:'var(--blue)', border:'1px solid var(--blue-dim)', fontSize:10, fontWeight:700, padding:'3px 10px', borderRadius:12 }}>PRO</span>
+            <span style={{ background:'var(--risky-dim)', color:'var(--risky)', fontSize:10, fontWeight:700, padding:'3px 10px', borderRadius:12 }}>TOP 15%</span>
+          </div>
+        </div>
+        <div style={{ flex:1 }} />
+        <button style={{ padding:'8px 18px', borderRadius:8, fontSize:13, fontWeight:600, background:'var(--card)', color:'var(--muted2)', border:'1px solid var(--border)' }}>Edit Profile</button>
+      </div>
+      <div style={{ display:'flex', gap:4, marginBottom:20, background:'var(--card)', borderRadius:10, padding:4, width:'fit-content', border:'1px solid var(--border)' }}>
+        {[['stats','Stats'],['history','Bet History'],['settings','Settings']].map(([id,label]) => (
+          <button key={id} onClick={() => setTab(id)} style={{ padding:'6px 18px', borderRadius:7, fontSize:13, fontWeight:600, background:tab===id?'var(--blue)':'transparent', color:tab===id?'#fff':'var(--muted2)', transition:'all 0.15s' }}>{label}</button>
+        ))}
+      </div>
+      {tab === 'stats' && (
+        <div>
+          <div style={{ display:'grid', gridTemplateColumns:'repeat(3,1fr)', gap:12, marginBottom:24 }}>
+            {stats.map(s => (
+              <div key={s.label} style={{ background:'var(--card)', border:'1px solid var(--border)', borderRadius:12, padding:16, display:'flex', alignItems:'center', gap:12 }}>
+                <span style={{ fontSize:22 }}>{s.icon}</span>
+                <div>
+                  <div style={{ fontFamily:'var(--mono)', fontSize:18, fontWeight:600 }}>{s.val}</div>
+                  <div style={{ fontSize:11, color:'var(--muted)' }}>{s.label}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div style={{ background:'var(--card)', border:'1px solid var(--border)', borderRadius:12, padding:20 }}>
+            <div style={{ fontWeight:600, marginBottom:16 }}>Performance by Sport</div>
+            {[['NBA',52,'+$480'],['NFL',44,'+$310'],['MLB',38,'+$220'],['Soccer',31,'-$180'],['UFC',29,'-$90']].map(([sport,win,pl]) => (
+              <div key={sport} style={{ display:'flex', alignItems:'center', gap:12, marginBottom:10 }}>
+                <span style={{ width:60, fontSize:12, color:'var(--muted2)' }}>{sport}</span>
+                <div style={{ flex:1, height:6, background:'var(--border)', borderRadius:4, overflow:'hidden' }}>
+                  <div style={{ width:`${win}%`, height:'100%', background:win>45?'var(--safe)':win>35?'var(--risky)':'var(--longshot)', borderRadius:4 }} />
+                </div>
+                <span style={{ fontFamily:'var(--mono)', fontSize:12, width:32, color:'var(--muted)' }}>{win}%</span>
+                <span style={{ fontFamily:'var(--mono)', fontSize:12, width:56, textAlign:'right', color:pl.startsWith('+')?'var(--safe)':'var(--longshot)' }}>{pl}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {tab === 'history' && (
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          {[['Apr 25','NBA 3-leg ML','win','+$340','+240'],['Apr 25','NFL Props 2-leg','loss','-$50','+195'],['Apr 24','NBA Longshot 5-leg','win','+$1,100','+2200'],['Apr 24','MLB 2-leg','loss','-$100','+210'],['Apr 23','Soccer Props 3-leg','loss','-$75','+580'],['Apr 22','UFC 2-leg','win','+$280','+720']].map(([date,parlay,result,payout,odds],i) => (
+            <div key={i} style={{ display:'flex', alignItems:'center', gap:12, background:'var(--card)', border:'1px solid var(--border)', borderRadius:10, padding:'12px 16px' }}>
+              <span style={{ fontSize:11, color:'var(--muted)', fontFamily:'var(--mono)', width:48 }}>{date}</span>
+              <span style={{ flex:1, fontSize:13 }}>{parlay}</span>
+              <span style={{ fontFamily:'var(--mono)', fontSize:12, color:'var(--muted)', width:48, textAlign:'right' }}>{odds}</span>
+              <span style={{ fontFamily:'var(--mono)', fontSize:13, fontWeight:600, color:result==='win'?'var(--safe)':'var(--longshot)', width:72, textAlign:'right' }}>{payout}</span>
+              <span style={{ fontSize:10, fontWeight:700, padding:'3px 8px', borderRadius:12, background:result==='win'?'var(--safe-dim)':'var(--longshot-dim)', color:result==='win'?'var(--safe)':'var(--longshot)', width:44, textAlign:'center' }}>{result.toUpperCase()}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {tab === 'settings' && (
+        <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
+          {[['Default Stake','$100'],['Preferred Sports','NFL, NBA, MLB'],['Risk Tolerance','Balanced'],['Notifications','Live + Big Wins'],['Odds Format','American (+/-)'],['Data Source','ESPN (Live)']].map(([label,val]) => (
+            <div key={label} style={{ display:'flex', alignItems:'center', background:'var(--card)', border:'1px solid var(--border)', borderRadius:10, padding:'14px 16px' }}>
+              <span style={{ flex:1, fontSize:13, color:'var(--muted2)' }}>{label}</span>
+              <span style={{ fontSize:13, fontWeight:500 }}>{val}</span>
+              <span style={{ color:'var(--muted)', marginLeft:16 }}>›</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ROOT APP
+// ─────────────────────────────────────────────────────────────────────────────
+function App() {
+  const { TweaksPanel, useTweaks } = window;
+  const [tweaks, setTweak] = useTweaks(TWEAK_DEFAULTS);
+  const [screen, setScreen] = useState('home');
+  const [showSlip, setShowSlip] = useState(false);
+  const [liveGames, setLiveGames] = useState([]);
+  const [espnStatus, setEspnStatus] = useState({ loading:true, error:null, lastUpdated:null });
+
+  // Shared slip state (AI parlays)
+  const [slip, setSlip] = useState([]);
+  const toggleParlay = id => setSlip(p => p.includes(id) ? p.filter(x=>x!==id) : [...p,id]);
+
+  // Custom prop legs (from Live screen)
+  const [customLegs, setCustomLegs] = useState([]);
+  const addCustomLeg = leg => { setCustomLegs(p => [...p, leg]); setShowSlip(true); };
+  const removeCustomLeg = idx => setCustomLegs(p => p.filter((_,i)=>i!==idx));
+
+  // Placeholder allParlays for slip (needs to be available at root level)
+  const [allParlaysCache, setAllParlaysCache] = useState([]);
+
+  const totalSlipCount = slip.length + customLegs.length;
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--blue', tweaks.accentBlue);
+    document.documentElement.style.setProperty('--safe', tweaks.safeColor);
+    document.documentElement.style.setProperty('--risky', tweaks.riskyColor);
+    document.documentElement.style.setProperty('--longshot', tweaks.longshotColor);
+  }, [tweaks.accentBlue, tweaks.safeColor, tweaks.riskyColor, tweaks.longshotColor]);
+
+  // Ticker
+  useEffect(() => {
+    const fetch4 = async () => {
+      const r = [];
+      for (const sc of SPORT_CONFIG.slice(0,4)) {
+        try { const res = await fetch(sc.espn); r.push(...transformESPN(await res.json(), sc.label, sc.emoji).filter(g=>g.isLive||g.isFinal).slice(0,2)); } catch {}
+      }
+      if (r.length) setLiveGames(r);
+    };
+    fetch4();
+    const id = setInterval(fetch4, 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  return (
+    <div style={{ display:'flex', flexDirection:'column', height:'100vh', overflow:'hidden' }}>
+      <LiveTicker liveGames={liveGames} />
+      <TopNav screen={screen} setScreen={setScreen} slipCount={totalSlipCount} onSlipOpen={() => setShowSlip(s=>!s)} espnStatus={espnStatus} />
+      <div style={{ flex:1, overflow:'hidden', display:'flex', flexDirection:'column' }}>
+        {screen === 'home' && <HomeScreen refreshMs={tweaks.refreshSeconds*1000} slip={slip} onToggleParlay={toggleParlay} onESPNStatus={setEspnStatus} />}
+        {screen === 'live' && <LiveScreen onAddCustomLeg={addCustomLeg} />}
+        {screen === 'profile' && <ProfileScreen />}
+      </div>
+      {showSlip && (
+        <BetSlip
+          slip={slip}
+          customLegs={customLegs}
+          allParlays={allParlaysCache}
+          onToggleParlay={toggleParlay}
+          onRemoveCustom={removeCustomLeg}
+          onClose={() => setShowSlip(false)}
+          defaultStake={tweaks.defaultStake}
+        />
+      )}
+      <TweaksPanel tweaks={tweaks} setTweak={setTweak}>
+        <TweakSection title="Data">
+          <TweakNumber label="Refresh (sec)" id="refreshSeconds" tweaks={tweaks} setTweak={setTweak} />
+          <TweakNumber label="Default Stake ($)" id="defaultStake" tweaks={tweaks} setTweak={setTweak} />
+        </TweakSection>
+        <TweakSection title="Colors">
+          <TweakColor label="Accent" id="accentBlue" tweaks={tweaks} setTweak={setTweak} />
+          <TweakColor label="Safe" id="safeColor" tweaks={tweaks} setTweak={setTweak} />
+          <TweakColor label="Risky" id="riskyColor" tweaks={tweaks} setTweak={setTweak} />
+          <TweakColor label="Longshot" id="longshotColor" tweaks={tweaks} setTweak={setTweak} />
+        </TweakSection>
+      </TweaksPanel>
+    </div>
+  );
+}
+
+const { TweakSection, TweakColor, TweakNumber } = window;
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+<template id="__bundler_thumbnail">
+  <svg viewBox="0 0 120 80" xmlns="http://www.w3.org/2000/svg">
+    <rect width="120" height="80" fill="#070b14"/>
+    <rect x="8" y="8" width="50" height="8" rx="3" fill="#4f8fff" opacity="0.8"/>
+    <rect x="8" y="22" width="100" height="5" rx="2" fill="#0d1728"/>
+    <rect x="8" y="32" width="48" height="22" rx="4" fill="#111d2e"/>
+    <rect x="8" y="32" width="48" height="3" rx="2" fill="#00d68f"/>
+    <rect x="62" y="32" width="48" height="22" rx="4" fill="#111d2e"/>
+    <rect x="62" y="32" width="48" height="3" rx="2" fill="#b47fff"/>
+    <rect x="8" y="62" width="100" height="5" rx="2" fill="#0d1728"/>
+  </svg>
+</template>
+</body>
+</html>
